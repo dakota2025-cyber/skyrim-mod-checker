@@ -18,12 +18,21 @@ import re
 import struct
 import sys
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 BASE_MASTERS = ["skyrim.esm", "update.esm", "dawnguard.esm",
                 "hearthfires.esm", "dragonborn.esm"]
 IGNORED_STAGING_FILES = {"__folder_managed_by_vortex", "meta.ini"}
 PLUGIN_EXTS = (".esp", ".esm", ".esl")
+KNOWN_OUTPUT = [(re.compile(rx), label) for rx, label in [
+    (r"^shadercache/", "Shader cache (Community Shaders)"),
+    (r"^sseedit cache/", "SSEEdit cache"),
+    (r"^sseedit backups/|^[^/]+\.(esm|esp|esl)\.save\.", "SSEEdit backups of plugins it edited"),
+    (r"^dialogueviews/", "Creation Kit dialogue views"),
+    (r"^source/scripts/|^scripts/source/|^scripts\.zip$", "Script source files (Creation Kit)"),
+    (r"^unifiedwatercache/|^uwloadorder\.hash$", "Water cache"),
+    (r"^[^/]+\.log$", "Log files"),
+]]
 # names Nexus uploaders often leave as-is; matching these means nothing
 GENERIC_NAMES = {"main", "main file", "main files", "optional", "optional file", "optional files",
                  "update", "patch", "patches", "fix", "hotfix", "esp", "esl", "plugin", "core"}
@@ -56,6 +65,11 @@ def parse_vortex_name(folder):
     (name - mod id - version parts - upload timestamp). Returns (folder, None)
     if it doesn't fit the pattern (manually added mods, etc).
     """
+    folder = re.sub(r"\.\d+$", "", folder)          # Vortex adds .1, .2 to repeat installs
+    # newer Vortex: 'Mod Name 12345 1.2.3 2026-07-12T04-04Z abcdefghi'
+    m = re.match(r"^(.*?)\s+(\d{2,})\s+\S+\s+\d{4}-\d{2}-\d{2}T\d{2}-\d{2}Z\s+\w+$", folder)
+    if m:
+        return m.group(1).strip(), m.group(2)
     parts = folder.split("-")
     if len(parts) < 3 or not (parts[-1].isdigit() and len(parts[-1]) >= 9):
         return folder, None
@@ -358,9 +372,11 @@ def run(args):
                 fa, fb = staged[a]["files"], staged[b]["files"]
                 if not fa or not fb:
                     continue
-                overlap = len(fa & fb) / min(len(fa), len(fb))
+                # measured against the BIGGER mod: a small patch that overrides part of
+                # its main file is normal; two near-identical file sets are not
+                overlap = len(fa & fb) / max(len(fa), len(fb))
                 same_name = simplify_name(parse_vortex_name(a)[0]) == simplify_name(parse_vortex_name(b)[0])
-                if overlap >= 0.5 or same_name:
+                if overlap >= 0.8 or same_name:
                     dup_lines.append(f"Nexus mod {mod_id}  ({overlap:.0%} of files shared)")
                     dup_lines.append(f"    {a}")
                     dup_lines.append(f"    {b}")
@@ -433,9 +449,11 @@ def run(args):
         else:
             disabled.append((info["size"], folder))
             disabled_size += info["size"]
-    rep.add("Mods doing nothing (every file overwritten)",
-            "All of this mod's files are supplied by other mods instead. If it's enabled,\n"
-            "it has no effect - you can likely disable or remove it.",
+    rep.add("Replaced mods (every file now comes from another mod)",
+            "Usually an old version left behind after updating, or a feature that was merged\n"
+            "into another mod (e.g. Community Shaders now includes many of its add-ons).\n"
+            "If it's disabled it's just taking space; if it's enabled it does nothing.\n"
+            "Either way it is normally safe to remove.",
             overwritten, "REVIEW")
     rep.add("Mods that are mostly overwritten (90%+ of files)",
             "Only a few of this mod's files win their conflicts. Check that's intended.",
@@ -542,26 +560,41 @@ def run(args):
                          r"hearthfires\.(esm|bsa)|dragonborn\.(esm|bsa)|cc[^/]*\.(esl|esm|bsa)|"
                          r"_resourcepack\.(esl|bsa)|marketplace[^/]*|video/.*|strings/.*|"
                          r"vortex\.deployment.*\.json|__folder_managed_by_vortex)$")
+    generated = collections.defaultdict(list)
     for dirpath, _, filenames in os.walk(data_dir):
         for f in filenames:
+            if f.lower() in IGNORED_STAGING_FILES:          # Vortex's own marker files
+                continue
             rel = norm(os.path.relpath(os.path.join(dirpath, f), data_dir))
             if rel in deployed_by or vanilla.match(rel):
                 continue
+            kind = next((label for rx, label in KNOWN_OUTPUT if rx.match(rel)), None)
+            if kind:
+                generated[kind].append(rel)
+                continue
             top = rel.split("/")[0] if "/" in rel else "(Data folder itself)"
             unmanaged[top].append(rel)
-    um_lines = []
+
+    def grouped(groups, show):
+        lines = []
+        for top, files in sorted(groups.items(), key=lambda x: -len(x[1])):
+            lines.append(f"{top}   {len(files)} file(s)")
+            for f in sorted(files)[:show]:
+                lines.append(f"      {f}")
+            if len(files) > show:
+                lines.append(f"      ... and {len(files) - show} more")
+        return lines
+
     total_um = sum(len(v) for v in unmanaged.values())
-    for top, files in sorted(unmanaged.items(), key=lambda x: -len(x[1])):
-        um_lines.append(f"{top}/   {len(files)} file(s)")
-        for f in sorted(files)[:8]:
-            um_lines.append(f"      {f}")
-        if len(files) > 8:
-            um_lines.append(f"      ... and {len(files) - 8} more")
     rep.add(f"Files in Data that Vortex doesn't manage  ({total_um} files)",
-            "Leftovers from manual installs, old mods or tool output. Some are expected\n"
-            "(e.g. SKSE's own scripts if you installed SKSE by hand). Anything you don't\n"
-            "recognise may be stale and overriding your mods.",
-            um_lines, "INFO")
+            "Leftovers from manual installs or old mods. SKSE's own scripts (scripts/*.pex)\n"
+            "are expected if you installed SKSE by hand. Anything else you don't recognise\n"
+            "may be stale and silently overriding your mods - especially meshes/textures.",
+            grouped(unmanaged, 10), "REVIEW")
+    rep.add(f"Tool output and caches in Data  ({sum(len(v) for v in generated.values())} files)",
+            "Made by tools or the game itself, not by mods. Normal to have; listed so they\n"
+            "don't clutter the section above.",
+            grouped(generated, 2), "INFO")
 
     header = (f"Skyrim Mod Checker v{VERSION}  -  "
               f"{datetime.datetime.now():%Y-%m-%d %H:%M}\n"
